@@ -10,6 +10,7 @@ use super::{
     COW_GROUP, COW_SUFFIX, DEFAULT_GROUP, EXTENT_ALIGNMENT_SECTORS, GSI_BLOCK_BYTES, SuperSlot,
 };
 use crate::error::{Front2Error, Result};
+use crate::gpt::BootSlot;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::path::Path;
@@ -209,24 +210,49 @@ fn require_known_names(slot: &SuperSlot, target: &LpMetadata) -> Result<()> {
         allowed.push(name.to_string());
         allowed.push(format!("{name}{COW_SUFFIX}"));
     }
+    let opposite_slot = SuperSlot::new(match slot.target() {
+        BootSlot::A => BootSlot::B,
+        BootSlot::B => BootSlot::A,
+    });
+    let mut opp_base: Vec<&str> = vec![opposite_slot.system(), opposite_slot.system_ext()];
+    opp_base.extend(opposite_slot.retained().iter().map(String::as_str));
+    let mut opposite_allowed: Vec<String> = Vec::with_capacity(opp_base.len() * 2);
+    for name in opp_base {
+        opposite_allowed.push(name.to_string());
+        opposite_allowed.push(format!("{name}{COW_SUFFIX}"));
+    }
     for partition in &target.partitions {
         let name = partition.name.as_str();
-        if !allowed.iter().any(|known| known == name) {
-            return Err(Front2Error::Plan(format!(
-                "super slot {} has the partition {name}, which is not one of {allowed:?}",
-                slot.target_index()
-            )));
+        if allowed.iter().any(|known| known == name) {
+            continue;
         }
+        if partition.extent_count == 0 && opposite_allowed.iter().any(|known| known == name) {
+            continue;
+        }
+        return Err(Front2Error::Plan(format!(
+            "super slot {} has the partition {name}, which is not one of {allowed:?}",
+            slot.target_index()
+        )));
     }
     let groups = [DEFAULT_GROUP, slot.dynamic_group(), COW_GROUP];
-    for group in &target.groups {
+    for (group_index, group) in target.groups.iter().enumerate() {
         let name = group.name.as_str();
-        if !groups.contains(&name) {
-            return Err(Front2Error::Plan(format!(
-                "super slot {} has the group {name}, which is not one of {groups:?}",
-                slot.target_index()
-            )));
+        if groups.contains(&name) {
+            continue;
         }
+        let empty_opposite_group = name == opposite_slot.dynamic_group()
+            && target
+                .partitions
+                .iter()
+                .filter(|p| p.group_index as usize == group_index)
+                .all(|p| p.extent_count == 0);
+        if empty_opposite_group {
+            continue;
+        }
+        return Err(Front2Error::Plan(format!(
+            "super slot {} has the group {name}, which is not one of {groups:?}",
+            slot.target_index()
+        )));
     }
     Ok(())
 }

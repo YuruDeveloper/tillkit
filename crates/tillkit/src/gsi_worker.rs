@@ -94,7 +94,7 @@ fn replaced_system(backup: &Path, source_slot: BootSlot, target_slot: BootSlot) 
 
 fn installable_slots(backup: &Path) -> Result<(BootSlot, BootSlot)> {
     let stock_slot = told_as_unsupported_slots(backup_boot_slot(backup))?;
-    let target_slot = install_target_slot(backup)?;
+    let target_slot = install_target_slot(backup, stock_slot)?;
     if stock_slot == BootSlot::A && target_slot == BootSlot::B {
         told_as_unsupported_slots(require_slot_a_active(backup))?;
     }
@@ -104,13 +104,59 @@ fn installable_slots(backup: &Path) -> Result<(BootSlot, BootSlot)> {
 // The install target is the test key slot, because the tool can only reproduce
 // the test key. The kk device holds the test key on slot A. find_testkey_slot
 // returns a slot only when one slot holds the test key. For no test key slot or
-// two test key slots, the target is slot B.
-fn install_target_slot(backup: &Path) -> Result<BootSlot> {
+// two test key slots, the target is slot B unless slot B in super is empty
+// (factory VAB device on slot A that has never received an OTA), in which case
+// we install in-place on slot A.
+fn install_target_slot(backup: &Path, stock_slot: BootSlot) -> Result<BootSlot> {
     match find_testkey_slot(backup) {
         Ok(slot) => Ok(slot),
-        Err(Front2Error::Unsupported(_)) => Ok(BootSlot::B),
+        Err(Front2Error::Unsupported(_)) => {
+            if stock_slot == BootSlot::A && super_slot_b_is_empty_and_a_populated(backup) {
+                Ok(BootSlot::A)
+            } else {
+                Ok(BootSlot::B)
+            }
+        }
         Err(other) => Err(other),
     }
+}
+
+fn super_slot_b_is_empty_and_a_populated(backup: &Path) -> bool {
+    use front2::gsi::BackupManifest;
+    use front2::gsi::gsi_candidate::SUPER_PARTITION;
+    use front2::super_image::{LpGeometry, LpMetadata, SuperSlot};
+    let Ok(abs) = std::path::absolute(backup) else {
+        return false;
+    };
+    let Ok(manifest) = BackupManifest::load(&abs) else {
+        return false;
+    };
+    let Ok(super_part) = manifest.partition(SUPER_PARTITION) else {
+        return false;
+    };
+    let Ok(mut file) = std::fs::File::open(&super_part.path) else {
+        return false;
+    };
+    let Ok(geometry) = LpGeometry::read(&mut file) else {
+        return false;
+    };
+    let slot_a = SuperSlot::new(BootSlot::A);
+    let slot_b = SuperSlot::new(BootSlot::B);
+    let Ok(meta_a) = LpMetadata::read_slot(&mut file, &geometry, slot_a.target_index()) else {
+        return false;
+    };
+    let Ok(meta_b) = LpMetadata::read_slot(&mut file, &geometry, slot_b.target_index()) else {
+        return false;
+    };
+    let a_populated = slot_a
+        .retained()
+        .iter()
+        .all(|name| meta_a.partition(name).is_ok_and(|p| p.extent_count > 0));
+    let b_empty = slot_b
+        .retained()
+        .iter()
+        .all(|name| meta_b.partition(name).is_ok_and(|p| p.extent_count == 0));
+    a_populated && b_empty
 }
 
 fn told_as_unsupported_slots<Value>(result: Result<Value>) -> Result<Value> {
